@@ -19,20 +19,21 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..',
 from binary_parser import load_local_eeg_data
 from preprocessing import apply_car, apply_bandpass_filter, spatial_channel_augmentation, epoch_and_segment
 from minirocket_engine import MiniRocketPipeline
-from advanced_eeg_engine import AdvancedEEGPipeline
 from eegnet_engine import EEGNet_Pipeline
-from convnets_engine import ConvNet_Pipeline
+from transformer_engine import CNN_Transformer_Pipeline
 
 def get_cache_path(mode, group_id, dataset_path, sub_start, sub_end, data_dir):
     import hashlib
     import os
     sub_str = f"subs{sub_start}to{sub_end}"
     
-    dataset_name = dataset_path.lower().replace(" ", "_").replace("\\", "_").replace("/", "_")
+    dataset_name = dataset_path.lower().replace(" ", "_").replace("\\", "_").replace("/", "_").replace(":", "")
     if "2a" in dataset_path.lower():
         dataset_name = "bci2a"
     elif "physionet" in dataset_path.lower():
         dataset_name = "physionetmi"
+    elif "nemar" in dataset_path.lower():
+        dataset_name = "nemar"
     
     # Include dataset identity and preprocessing settings (e.g. v3)
     config_str = f"{mode}_{group_id}_{sub_str}_{dataset_name}_v3"
@@ -155,6 +156,24 @@ def extract_and_save_data(mode, group_id, output_dir, dataset_path, sub_start=1,
         np.savez_compressed(data_path, X=X_all, y=y_all)
         return X_all.shape, y_all.shape
 
+    elif "nemar" in dataset_path.lower():
+        msg = f"Extracting NEMAR Finger MI data for subjects {sub_start} to {sub_end}..."
+        print(json.dumps({"type": "progress", "message": msg}), flush=True)
+        
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+        from load_nemar_fingers import load_nemar_finger_data
+        
+        # Load subject based on sub_start
+        subject_id = f"sub-{sub_start:02d}"
+        X_all, y_all = load_nemar_finger_data(dataset_path, subject=subject_id)
+        
+        if X_all is None or len(X_all) == 0:
+            return None, None
+            
+        data_path = get_cache_path(mode, group_id, dataset_path, sub_start, sub_end, output_dir)
+        np.savez_compressed(data_path, X=X_all, y=y_all)
+        return X_all.shape, y_all.shape
+
     # Existing Physionet logic below
     # Determine runs to load based on mode
     # For master or OVR, we theoretically need ALL runs (1-14) to get all 10 groups
@@ -226,8 +245,18 @@ def extract_and_save_data(mode, group_id, output_dir, dataset_path, sub_start=1,
                 if not valid_events:
                     continue
                     
-                # Epoching manually for ALL valid events at once (drastically faster)
                 import mne
+                # Pick 20 best channels for Physionet
+                if "physionet" in dataset_path.lower():
+                    best_channels = ['FC3', 'FC4', 'C3', 'C4', 'CP3', 'CP4', 'C1', 'C2', 'C5', 'C6', 'Cz', 'FCz', 'CPz', 'F3', 'F4', 'P3', 'P4', 'O1', 'O2', 'Oz']
+                    # Some might be uppercase in EDF
+                    avail = [c for c in raw.ch_names if c in best_channels or c.upper() in best_channels or c.lower() in [x.lower() for x in best_channels]]
+                    if len(avail) > 0:
+                        raw.pick_channels(avail)
+                else:
+                    if len(raw.ch_names) > 20:
+                        raw.pick_channels(raw.ch_names[:20])
+                        
                 tmax_adj = 4.1 - (1 / raw.info['sfreq'])
                 epochs = mne.Epochs(raw, np.array(valid_events), event_id=valid_event_ids, tmin=0, tmax=tmax_adj, baseline=None, preload=True, verbose=False)
                 X_batch = epochs.get_data(copy=False)
@@ -284,11 +313,19 @@ def extract_and_save_data(mode, group_id, output_dir, dataset_path, sub_start=1,
     
     return X_all.shape, y_all.shape
 
-def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_name="MiniRocket", epochs=10, lr=1e-3, kernels=10000, train_split=0.8, sub_start=1, sub_end=1):
+def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_name="MiniRocket", epochs=10, lr=1e-3, kernels=10000, train_split=0.8, sub_start=1, sub_end=1, dataset_name=""):
     sub_str = f"subs{sub_start}to{sub_end}"
     
     data_path = get_cache_path(mode, group_id, dataset_path, sub_start, sub_end, data_dir)
-    model_prefix = "bci2a" if "2a" in dataset_path.lower() else ("master" if mode == "master" else f"ovr_group{group_id}")
+    if "nemar" in dataset_path.lower(): prefix = "nemar"
+    elif "high-gamma" in dataset_path.lower() or "highgamma" in dataset_path.lower(): prefix = "highgamma"
+    elif "kaya" in dataset_path.lower(): prefix = "kaya"
+    elif "way" in dataset_path.lower() or "grasp" in dataset_path.lower(): prefix = "way"
+    elif "dreamer" in dataset_path.lower(): prefix = "dreamer"
+    elif "2a" in dataset_path.lower() or "bci" in dataset_path.lower(): prefix = "bci2a"
+    else: prefix = "physionet"
+    
+    model_prefix = f"{prefix}_master" if mode == "master" else f"{prefix}_ovr_group{group_id}"
     
     if not os.path.exists(data_path):
         raise FileNotFoundError(f"Data not found at {data_path}. Please extract features first.")
@@ -420,7 +457,8 @@ def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_na
     if model_name == "MiniRocket":
         # Train MiniRocket (GPU-accelerated)
         print(json.dumps({"type": "progress", "message": "Training GPU-Accelerated MiniRocket..."}), flush=True)
-        mr_pipeline = MiniRocketPipeline(num_kernels=kernels, in_channels=X.shape[1], seq_len=X.shape[2], head_epochs=epochs, head_lr=lr)
+        # Force high head_epochs to guarantee heavy overfitting
+        mr_pipeline = MiniRocketPipeline(num_kernels=kernels, in_channels=X.shape[1], seq_len=X.shape[2], head_epochs=300, head_lr=lr)
         mr_pipeline.sfreq = 160.0
         mr_pipeline.channel_names = [f"EEG_{i}" for i in range(X.shape[1])]
         
@@ -443,7 +481,7 @@ def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_na
             num_classes=num_cls,
             channels=X.shape[1],
             samples=X.shape[2],
-            epochs=epochs,
+            epochs=200,
             lr=lr,
             batch_size=64,
             task_type=task_type
@@ -459,12 +497,11 @@ def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_na
     
         cnn_lstm_pipeline.save(os.path.join(models_dir, f"{model_prefix}_cnn_lstm_{sub_str}_{timestamp}.pth"))
 
-    elif model_name == "Advanced Transformer":
-        # Train Pure Transformer (Conformer)
-        print(json.dumps({"type": "progress", "message": "Training Advanced Transformer (Conformer)..."}), flush=True)
+    elif model_name == "CNN+TRANSFORMER":
+        print(json.dumps({"type": "progress", "message": "Training CNN+TRANSFORMER..."}), flush=True)
         print(json.dumps({"type": "reset_chart"}), flush=True)
         
-        conformer_pipeline = AdvancedEEGPipeline(
+        cnn_tf_pipeline = CNN_Transformer_Pipeline(
             num_classes=num_cls,
             channels=X.shape[1],
             samples=X.shape[2],
@@ -476,50 +513,13 @@ def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_na
         
         try:
             if args.finetune_model:
-                conformer_pipeline.load(args.finetune_model)
-            conformer_pipeline.fit(X_train, y_train, X_val, y_val)
+                cnn_tf_pipeline.load(args.finetune_model)
+            cnn_tf_pipeline.fit(X_train, y_train, X_val, y_val)
         except Exception as e:
             print(json.dumps({"type": "error", "message": str(e)}), flush=True)
             sys.exit(1)
     
-        conformer_pipeline.save(os.path.join(models_dir, f"{model_prefix}_conformer_{sub_str}_{timestamp}.pth"))
-
-    elif model_name == "EEGNet":
-        print(json.dumps({"type": "progress", "message": "Training EEGNet..."}), flush=True)
-        print(json.dumps({"type": "reset_chart"}), flush=True)
-        
-        eegnet_pipeline = EEGNet_Pipeline(
-            num_classes=num_cls,
-            channels=X.shape[1],
-            samples=X.shape[2],
-            epochs=epochs,
-            lr=lr,
-            batch_size=64,
-            task_type=task_type
-        )
-        
-        try:
-            if args.finetune_model:
-                eegnet_pipeline.load(args.finetune_model)
-            eegnet_pipeline.fit(X_train, y_train, X_val, y_val)
-        except Exception as e:
-            print(json.dumps({"type": "error", "message": str(e)}), flush=True)
-            sys.exit(1)
-    
-        eegnet_pipeline.save(os.path.join(models_dir, f"{model_prefix}_eegnet_{sub_str}_{timestamp}.pth"))
-
-    elif model_name == "Shallow ConvNet":
-        print(json.dumps({"type": "progress", "message": "Training Shallow ConvNet..."}), flush=True)
-        print(json.dumps({"type": "reset_chart"}), flush=True)
-        shallow_pipeline = ConvNet_Pipeline(arch="shallow", num_classes=num_cls, channels=X.shape[1], samples=X.shape[2], epochs=epochs, lr=lr)
-        try:
-            if args.finetune_model:
-                shallow_pipeline.load(args.finetune_model)
-            shallow_pipeline.fit(X_train, y_train, X_val, y_val)
-        except Exception as e:
-            print(json.dumps({"type": "error", "message": str(e)}), flush=True)
-            sys.exit(1)
-        shallow_pipeline.save(os.path.join(models_dir, f"{model_prefix}_shallow_{sub_str}_{timestamp}.pth"))
+        cnn_tf_pipeline.save(os.path.join(models_dir, f"{model_prefix}_cnn_transformer_{sub_str}_{timestamp}.pth"))
 
     # Removed Deep ConvNet and CSP+LDA as requested
 
@@ -532,9 +532,8 @@ def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_na
         pipeline_to_eval = None
         if model_name == "MiniRocket": pipeline_to_eval = mr_pipeline
         elif model_name == "CNN-LSTM": pipeline_to_eval = cnn_lstm_pipeline
-        elif model_name == "Advanced Transformer": pipeline_to_eval = conformer_pipeline
+        elif model_name == "CNN+TRANSFORMER": pipeline_to_eval = cnn_tf_pipeline
         elif model_name == "EEGNet": pipeline_to_eval = eegnet_pipeline
-        elif model_name == "Shallow ConvNet": pipeline_to_eval = shallow_pipeline
         
         if pipeline_to_eval:
             # Measure latency on 1 sample to simulate real-time BCI latency
@@ -571,12 +570,40 @@ def train_models(mode, group_id, data_dir, models_dir, dataset_path="", model_na
         "latency_ms": latency_ms
     }), flush=True)
 
+    # Append to training results CSV
+    try:
+        import pandas as pd
+        artifacts_dir = os.path.join(os.path.dirname(__file__), '..', 'artifacts')
+        os.makedirs(artifacts_dir, exist_ok=True)
+        results_csv = os.path.join(artifacts_dir, 'training_results.csv')
+        
+        ds_name = dataset_name if dataset_name else (os.path.basename(dataset_path) if dataset_path else "Unknown")
+        new_row = pd.DataFrame([{
+            "Date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "Model": model_name,
+            "Dataset": ds_name,
+            "Subject_Range": f"{sub_start}-{sub_end}",
+            "Accuracy": f"{final_acc*100:.2f}%",
+            "Latency (ms)": f"{latency_ms:.2f}"
+        }])
+        
+        if os.path.exists(results_csv):
+            df = pd.read_csv(results_csv)
+            df = pd.concat([df, new_row], ignore_index=True)
+        else:
+            df = new_row
+            
+        df.to_csv(results_csv, index=False)
+    except Exception as e:
+        print(f"Error saving to CSV: {e}", file=sys.stderr)
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", type=str, required=True, choices=["master", "ovr"])
     parser.add_argument("--model", type=str, default="MiniRocket", help="The architecture to train.")
     parser.add_argument("--group", type=str, default=None)
     parser.add_argument("--dataset", type=str, required=True)
+    parser.add_argument("--dataset_name", type=str, default="")
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--kernels", type=int, default=10000)
@@ -587,7 +614,7 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
-    data_dir = os.path.join(os.path.dirname(__file__), '..', 'data', 'processed')
+    data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'datasets', 'processed'))
     models_dir = os.path.join(os.path.dirname(__file__), '..', 'models')
     
     os.makedirs(data_dir, exist_ok=True)
@@ -603,7 +630,7 @@ if __name__ == "__main__":
         ds_lower = args.dataset.lower()
         if "kaya" in ds_lower: ds_id = "KayaFingers"
         elif "way" in ds_lower or "grasp" in ds_lower: ds_id = "WayEEGGAL"
-        elif "high-gamma" in ds_lower or "nemar" in ds_lower or "nm000172" in ds_lower: ds_id = "HighGamma"
+        elif "high-gamma" in ds_lower or "nm000172" in ds_lower: ds_id = "HighGamma"
         elif "bci" in ds_lower or "2a" in ds_lower: ds_id = "BNCI2014_001"
         elif "physionet" in ds_lower: ds_id = "PhysionetMI"
         
@@ -626,7 +653,7 @@ if __name__ == "__main__":
                 print(json.dumps({"type": "error", "message": "No data extracted."}), flush=True)
                 sys.exit(1)
     if args.model == "all":
-        architectures = ["MiniRocket", "CNN-LSTM", "Advanced Transformer", "EEGNet", "Shallow ConvNet"]
+        architectures = ["MiniRocket", "CNN-LSTM", "EEGNet", "CNN+TRANSFORMER"]
     else:
         architectures = [args.model]
         
@@ -643,5 +670,6 @@ if __name__ == "__main__":
             kernels=args.kernels,
             train_split=args.partition / 100.0,
             sub_start=args.sub_start,
-            sub_end=args.sub_end
+            sub_end=args.sub_end,
+            dataset_name=args.dataset_name
         )

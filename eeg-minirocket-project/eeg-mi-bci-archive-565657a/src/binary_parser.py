@@ -52,17 +52,22 @@ def load_local_eeg_data(subject_id, runs, data_dir=r'd:\eeg-minirocket-project\p
     - events_list: list of event arrays
     - event_id_mappings: list of dicts mapping integer event IDs to string labels
     """
-    subject_str = f"S{subject_id:03d}"
-    subject_dir = os.path.join(data_dir, subject_str)
+    from mne.datasets import eegbci
     
     raws = []
     events_list = []
     event_id_mappings = []
     
-    for r in runs:
-        run_str = f"R{r:02d}"
-        edf_file = os.path.join(subject_dir, f"{subject_str}{run_str}.edf")
-        if not os.path.exists(edf_file):
+    try:
+        # Fetch file paths using mne datasets (caches automatically)
+        edf_files = eegbci.load_data(subject_id, runs)
+    except Exception as e:
+        print(f"Failed to fetch data via MNE for subject {subject_id}: {e}")
+        edf_files = [None] * len(runs)
+        
+    for i, r in enumerate(runs):
+        edf_file = edf_files[i] if i < len(edf_files) else None
+        if edf_file is None or not os.path.exists(edf_file):
             print(f"File not found: {edf_file}")
             raws.append(None)
             events_list.append(None)
@@ -344,35 +349,6 @@ def generate_dataset_toc(data_dir=r'd:\eeg-minirocket-project\physionet', datase
                 except Exception as e:
                     print(f"Error parsing {gdf_file} for TOC: {e}")
                     
-    elif dataset_type == "dreamer":
-        import glob
-        mat_files = glob.glob(os.path.join(data_dir, "DREAMER.mat"))
-        if not mat_files:
-            mat_files = glob.glob(os.path.join(data_dir, "**", "DREAMER.mat"), recursive=True)
-            
-        if mat_files:
-            detailed_toc.append({
-                "Subject": "All Subjects",
-                "EDF_File": os.path.basename(mat_files[0]),
-                "Run": "N/A",
-                "Task_Type": "DREAMER Emotion",
-                "T0": "Valence",
-                "T1": "Arousal",
-                "T2": "Dominance",
-                "T3": "",
-                "T4": "",
-                "Status": "VALID - PROTOCOL CLASSIFIED",
-                "Quality_Flag": "",
-                "Group": "Emotion",
-                "Trials": 414,  # 23 subjects * 18 trials
-                "Trials_T0": 414,
-                "Trials_T1": 414,
-                "Trials_T2": 414,
-                "Trials_T3": 0,
-                "Trials_T4": 0
-            })
-            toc_data["1"]["Trials"] += 414
-
     elif dataset_type == "high-gamma":
         import glob
         all_files = []
